@@ -7,6 +7,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import tempfile
 from datetime import datetime
 from pathlib import Path
@@ -19,6 +20,8 @@ STATE_FILE = ".goal-framework.json"
 SKILLS_ROOT = FRAMEWORK_ROOT / "skills"
 PROJECT_SKILLS_ROOT = Path(".agents") / "skills"
 MANAGED_SKILLS = ("goal-framework-operator",)
+V2_FILES = (".goal/PROJECT.md", ".goal/WORK.md")
+LEGACY_FILES = ("docs/PROJECT.md", "docs/CURRENT.md", "goals/GOAL-TEMPLATE.md")
 PYTHON_BYTECODE_GITIGNORE_RULES = (
     "__pycache__/",
     "*.pyc",
@@ -57,13 +60,41 @@ def commands() -> dict[str, str | None]:
     }
 
 
-def merge_agents_section(project: Path, dry_run: bool) -> None:
-    agents_path = project / "AGENTS.md"
-    section = (
-        (TEMPLATES / "goal-framework-agents-section.md")
-        .read_text(encoding="utf-8")
-        .strip()
-    )
+def checked_target(project: Path, relative: str | Path) -> Path:
+    """Never follow a project-controlled symlink/junction to a managed target."""
+    path = Path(relative)
+    if path.anchor or ".." in path.parts:
+        raise ValueError(f"无效的受管路径：{relative}")
+    target = project
+    for part in path.parts:
+        target = target / part
+        try:
+            info = target.lstat()
+        except FileNotFoundError:
+            continue
+        if stat.S_ISLNK(info.st_mode) or (
+            getattr(info, "st_file_attributes", 0)
+            & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+        ):
+            raise ValueError(f"拒绝写入链接路径：{target}")
+    return target
+
+
+def project_layout(state: dict | None, legacy: bool = False) -> str:
+    if state is None:
+        return "legacy" if legacy else "v2"
+    layout = state.get("layout", "legacy")
+    if layout not in ("legacy", "v2"):
+        raise ValueError(f"无法识别项目布局：{layout}")
+    if legacy and layout != "legacy":
+        raise ValueError("项目已使用 v2 布局，不能通过 --legacy 切换。")
+    return layout
+
+
+def merge_agents_section(project: Path, dry_run: bool, layout: str) -> None:
+    agents_path = checked_target(project, "AGENTS.md")
+    name = "goal-framework-v2" if layout == "v2" else "goal-framework"
+    section = (TEMPLATES / f"{name}-agents-section.md").read_text(encoding="utf-8").strip()
     block = f"{START_MARKER}\n{section}\n{END_MARKER}\n"
     if dry_run:
         status("将创建或更新 AGENTS.md 中的 Goal Framework 受管区块。")
@@ -87,7 +118,7 @@ def merge_agents_section(project: Path, dry_run: bool) -> None:
 
 def ensure_python_bytecode_gitignore(project: Path, dry_run: bool) -> None:
     """Add missing Python bytecode ignore rules without changing user rules."""
-    gitignore_path = project / ".gitignore"
+    gitignore_path = checked_target(project, ".gitignore")
     current = (
         gitignore_path.read_text(encoding="utf-8-sig") if gitignore_path.exists() else ""
     )
@@ -116,14 +147,19 @@ def copy_template(
     project: Path, relative_path: str, force: bool, dry_run: bool
 ) -> None:
     source = TEMPLATES / relative_path
-    target = project / relative_path
+    target = checked_target(project, relative_path)
     if target.exists() and not force:
         status(f"保留已有文件：{relative_path}")
         return
     status(f"写入模板：{relative_path}")
     if not dry_run:
         target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(source, target)
+        if relative_path in V2_FILES:
+            target.write_text(
+                source.read_text(encoding="utf-8-sig"), encoding="utf-8", newline="\n"
+            )
+        else:
+            shutil.copyfile(source, target)
 
 
 def ignored_skill_path(relative: Path) -> bool:
@@ -162,15 +198,7 @@ def skill_state() -> dict[str, dict[str, object]]:
 
 
 def safe_skill_target(project: Path, skill_name: str, relative: Path) -> Path:
-    target_root = project / PROJECT_SKILLS_ROOT / skill_name
-    target = target_root / relative
-    resolved_project = project.resolve()
-    resolved_parent = target.parent.resolve()
-    if not resolved_parent.is_relative_to(resolved_project):
-        raise ValueError(f"skill 目标路径越出项目目录：{target}")
-    if target.is_symlink():
-        raise ValueError(f"拒绝覆盖符号链接形式的受管 skill 文件：{target}")
-    return target
+    return checked_target(project, PROJECT_SKILLS_ROOT / skill_name / relative)
 
 
 def atomic_copy(source: Path, target: Path) -> None:
@@ -240,16 +268,15 @@ def sync_project_skills(project: Path, dry_run: bool = False) -> None:
 
 
 def write_state(
-    project: Path, initialized_at: str | None = None, dry_run: bool = False
+    project: Path, layout: str, dry_run: bool = False
 ) -> None:
-    path = project / STATE_FILE
+    path = checked_target(project, STATE_FILE)
     existing = read_state(project) or {}
     current_date = datetime.now().astimezone().date().isoformat()
     state = {
         "version": framework_version(),
-        "initializedAt": existing.get("initializedAt")
-        or initialized_at
-        or current_date,
+        "layout": layout,
+        "initializedAt": existing.get("initializedAt") or current_date,
         "updatedAt": current_date,
         "skills": skill_state(),
     }
@@ -262,10 +289,13 @@ def write_state(
 
 
 def read_state(project: Path) -> dict | None:
-    path = project / STATE_FILE
+    path = checked_target(project, STATE_FILE)
     if not path.exists():
         return None
     try:
-        return json.loads(path.read_text(encoding="utf-8-sig"))
+        state = json.loads(path.read_text(encoding="utf-8-sig"))
+        if not isinstance(state, dict):
+            raise ValueError(f"{STATE_FILE} 必须是 JSON 对象。")
+        return state
     except json.JSONDecodeError as exc:
         raise ValueError(f"{STATE_FILE} 格式无效：{exc}") from exc
