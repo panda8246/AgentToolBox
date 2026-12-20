@@ -131,6 +131,21 @@
       "manualActions": [
         "无需迁移文档结构。升级只分发新规则，不改写已有目标、技术方案、项目总纲或当前状态；对话变更在用户确认同步后才更新记录。"
       ]
+    },
+    {
+      "version": "2.0.0",
+      "changes": [
+        "新项目默认采用 .goal/PROJECT.md、WORK.md 和按需生成的完整方案，每次只聚焦一项工作。",
+        "新增 resume、replan、record、finish。方案变化时对照当前实现，按验收项保留或撤销旧证据。"
+      ],
+      "managedFiles": [
+        "AGENTS.md (GOAL-FRAMEWORK 受管区块)",
+        ".agents/skills/goal-framework-operator/**",
+        ".goal-framework.json"
+      ],
+      "manualActions": [
+        "默认更新保留原文件布局及旧命令。选择 goal-update.py --to-v2 后，旧方案、目标和归档原样保留，需对照实际进度重新建立当前工作。"
+      ]
     }
   ]
 }

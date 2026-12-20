@@ -1,0 +1,28 @@
+{
+  "case": "tracker-replan-1",
+  "ok": true,
+  "passed": [
+    "empty_start",
+    "partial_v1",
+    "stale_plan_refused",
+    "read_only_preview",
+    "fresh_read_only_resume",
+    "current_plan",
+    "archived_v1",
+    "dropped_requirement",
+    "evidence_preserved",
+    "timer_pending",
+    "history_pending",
+    "export_pending",
+    "premature_finish_refused",
+    "v2_revalidated",
+    "archived_v2",
+    "doctor"
+  ],
+  "startup_chars": {
+    "rules": 392,
+    "project": 119,
+    "work": 401,
+    "total": 912
+  }
+}

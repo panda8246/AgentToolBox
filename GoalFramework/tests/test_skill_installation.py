@@ -51,7 +51,7 @@ class SkillInstallationTests(unittest.TestCase):
             encoding="utf-8",
         )
 
-    def initialize(self) -> subprocess.CompletedProcess[str]:
+    def initialize(self, *, legacy: bool = True) -> subprocess.CompletedProcess[str]:
         result = self.run_python(
             INIT_COMMAND,
             "--project-path",
@@ -60,9 +60,186 @@ class SkillInstallationTests(unittest.TestCase):
             "manual",
             "--skip-native-init",
             "--no-agent-prompt",
+            *(["--legacy"] if legacy else []),
         )
         self.assertEqual(0, result.returncode, result.stderr + result.stdout)
         return result
+
+    def state(self) -> dict:
+        return json.loads((self.project / ".goal-framework.json").read_text("utf-8"))
+
+    def test_default_v2_only_installs_short_entry_and_empty_work(self) -> None:
+        self.initialize(legacy=False)
+        self.assertEqual(self.state()["layout"], "v2")
+        self.assertEqual(self.state()["version"], FRAMEWORK_VERSION)
+        self.assertEqual(source_runtime_files(), self.installed_files())
+        goal = self.project / ".goal"
+        self.assertEqual({"PROJECT.md", "WORK.md"}, {p.name for p in goal.iterdir()})
+        self.assertEqual(
+            (goal / "WORK.md").read_bytes(),
+            "# 当前工作\n\n暂无活跃工作。\n".encode(),
+        )
+        self.assertFalse((self.project / "docs").exists())
+        self.assertFalse((self.project / "goals").exists())
+        agents = (self.project / "AGENTS.md").read_text("utf-8")
+        self.assertIn(".goal/PROJECT.md", agents)
+        self.assertIn(".goal/WORK.md", agents)
+        self.assertIn("replan", agents)
+        self.assertNotIn("docs/CURRENT.md", agents)
+
+    def test_v2_repeat_init_and_update_preserve_work_and_plans(self) -> None:
+        self.initialize(legacy=False)
+        goal = self.project / ".goal"
+        (goal / "plans").mkdir()
+        files = [goal / name for name in ("PROJECT.md", "WORK.md", "plans/demo.md")]
+        for path in files:
+            path.write_bytes(f"# {path.name}\r\n用户内容\r\n".encode())
+        before = {p: p.read_bytes() for p in files}
+        repeated = self.run_python(
+            INIT_COMMAND, "-p", str(self.project), "--agent", "manual", "--force"
+        )
+        self.assertEqual(0, repeated.returncode, repeated.stderr)
+        self.assertNotIn("init-prompt.md", repeated.stdout)
+        changed = self.run_python(
+            INIT_COMMAND, "-p", str(self.project), "--agent", "manual", "--legacy"
+        )
+        self.assertNotEqual(0, changed.returncode)
+        state = self.state()
+        state["version"] = "1.4.4"
+        state_path = self.project / ".goal-framework.json"
+        state_path.write_text(json.dumps(state), encoding="utf-8")
+        dry = self.run_python(UPDATE_COMMAND, "-p", str(self.project), "--dry-run")
+        self.assertEqual(0, dry.returncode, dry.stderr)
+        self.assertEqual(state, self.state())
+        result = self.run_python(UPDATE_COMMAND, "-p", str(self.project), "--yes")
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertEqual("v2", self.state()["layout"])
+        self.assertEqual(FRAMEWORK_VERSION, self.state()["version"])
+        self.assertFalse((self.project / "goals").exists())
+        self.assertFalse((self.project / "docs").exists())
+        self.assertEqual(before, {p: p.read_bytes() for p in files})
+        self.assertIn(".goal/WORK.md", (self.project / "AGENTS.md").read_text("utf-8"))
+
+    def test_fresh_init_does_not_overwrite_preexisting_work(self) -> None:
+        goal = self.project / ".goal"
+        goal.mkdir()
+        existing = goal / "WORK.md"
+        existing.write_bytes(b"preexisting\n")
+        self.initialize(legacy=False)
+        self.assertEqual(existing.read_bytes(), b"preexisting\n")
+
+    def test_init_rejects_linked_goal_directory_before_writing(self) -> None:
+        with tempfile.TemporaryDirectory() as target:
+            link = self.project / ".goal"
+            try:
+                link.symlink_to(target, target_is_directory=True)
+            except OSError as exc:
+                if sys.platform != "win32":
+                    self.skipTest(f"无法创建目录链接：{exc}")
+                # A junction works even without Windows symlink privileges.
+                import _winapi
+
+                try:
+                    _winapi.CreateJunction(target, str(link))
+                except PermissionError as junction_error:
+                    self.skipTest(f"无法创建目录联接：{junction_error}")
+            result = self.run_python(
+                INIT_COMMAND, "-p", str(self.project), "--agent", "manual"
+            )
+            self.assertNotEqual(0, result.returncode)
+            self.assertIn("拒绝写入链接路径", result.stderr)
+            self.assertEqual([], list(Path(target).iterdir()))
+            self.assertFalse((self.project / ".goal-framework.json").exists())
+
+    def test_unmarked_layout_keeps_legacy_on_repeat_init(self) -> None:
+        self.initialize()
+        state = self.state()
+        state.pop("layout")
+        state["version"] = "1.4.4"
+        (self.project / ".goal-framework.json").write_text(json.dumps(state), "utf-8")
+        self.initialize(legacy=False)
+        self.assertEqual("legacy", self.state()["layout"])
+        self.assertFalse((self.project / ".goal").exists())
+        self.assert_current_instructions_installed()
+
+    def test_explicit_switch_from_unmarked_legacy_preserves_old_files(self) -> None:
+        self.initialize()
+        state = self.state()
+        state.pop("layout")
+        state["version"] = "1.4.4"
+        (self.project / ".goal-framework.json").write_text(json.dumps(state), "utf-8")
+        documents = (
+            "docs/PROJECT.md",
+            "docs/CURRENT.md",
+            "docs/technical-plans/original.md",
+            "goals/GOAL-TEMPLATE.md",
+            "goals/active/partly-done.md",
+            "goals/archive/previous.md",
+        )
+        before = {}
+        for name in documents:
+            path = self.project / name
+            path.parent.mkdir(exist_ok=True)
+            before[path] = f"\ufeff# 原始材料 {name}\r\n".encode()
+            path.write_bytes(before[path])
+        result = self.run_python(
+            UPDATE_COMMAND, "-p", str(self.project), "--to-v2", "--yes"
+        )
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertIn("未自动迁移活跃目标", result.stdout)
+        self.assertIn("replan", result.stdout)
+        self.assertEqual("v2", self.state()["layout"])
+        self.assertEqual(before, {p: p.read_bytes() for p in before})
+        self.assertEqual(
+            (self.project / ".goal/PROJECT.md").read_bytes(),
+            before[self.project / "docs/PROJECT.md"],
+        )
+        self.assertEqual(
+            (self.project / ".goal/WORK.md").read_bytes(),
+            "# 当前工作\n\n暂无活跃工作。\n".encode(),
+        )
+        self.assertIn(".goal/WORK.md", (self.project / "AGENTS.md").read_text("utf-8"))
+
+    def test_same_version_switch_requires_confirmation_and_dry_run_is_read_only(self) -> None:
+        self.initialize()
+        command = [str(UPDATE_COMMAND), "-p", str(self.project), "--to-v2"]
+
+        def snapshot() -> dict[Path, bytes]:
+            return {p: p.read_bytes() for p in self.project.rglob("*") if p.is_file()}
+
+        before = snapshot()
+        dry = self.run_python(UPDATE_COMMAND, *command[1:], "--dry-run")
+        self.assertEqual(0, dry.returncode, dry.stderr)
+        self.assertIn("预览完成", dry.stdout)
+        self.assertEqual(before, snapshot())
+        cancelled = subprocess.run(
+            [sys.executable, *command], input="0\n", encoding="utf-8", capture_output=True
+        )
+        self.assertEqual(0, cancelled.returncode, cancelled.stderr)
+        self.assertIn("已取消", cancelled.stdout)
+        self.assertEqual(before, snapshot())
+        self.assertFalse((self.project / ".goal").exists())
+        result = self.run_python(UPDATE_COMMAND, *command[1:], "--yes")
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertEqual("v2", self.state()["layout"])
+
+    def test_layout_switch_refuses_collision_before_other_changes(self) -> None:
+        self.initialize()
+        directory = self.project / ".goal"
+        directory.mkdir()
+        for name in ("PROJECT.md", "WORK.md"):
+            with self.subTest(name=name):
+                conflict = directory / name
+                conflict.write_bytes(b"existing content")
+                result = self.run_python(
+                    UPDATE_COMMAND, "-p", str(self.project), "--to-v2", "--yes"
+                )
+                self.assertNotEqual(0, result.returncode)
+                self.assertIn("拒绝覆盖", result.stderr)
+                self.assertEqual("legacy", self.state()["layout"])
+                self.assertEqual([conflict], list(directory.iterdir()))
+                self.assertEqual(b"existing content", conflict.read_bytes())
+                conflict.unlink()
 
     def installed_files(self) -> set[str]:
         root = self.project / INSTALLED_SKILL
@@ -280,6 +457,7 @@ class SkillInstallationTests(unittest.TestCase):
         state_path = self.project / ".goal-framework.json"
         state = json.loads(state_path.read_text(encoding="utf-8"))
         state["version"] = "1.4.3"
+        state.pop("layout")
         state["skills"]["goal-framework-operator"]["version"] = "1.4.3"
         state_path.write_text(
             json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
@@ -340,7 +518,11 @@ class SkillInstallationTests(unittest.TestCase):
         installed_skill = (
             self.project / INSTALLED_SKILL / "SKILL.md"
         ).read_text(encoding="utf-8")
-        self.assertIn("## Technical plan persistence", installed_skill)
+        self.assertIn("references/legacy.md", installed_skill)
+        legacy = self.project / INSTALLED_SKILL / "references" / "legacy.md"
+        self.assertIn("## Technical plan persistence", legacy.read_text("utf-8"))
+        self.assertEqual("legacy", self.state()["layout"])
+        self.assertFalse((self.project / ".goal").exists())
         self.assertEqual(
             "keep this plan unchanged\n", plan_path.read_text(encoding="utf-8")
         )

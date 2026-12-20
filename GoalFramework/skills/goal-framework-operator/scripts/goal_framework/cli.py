@@ -8,6 +8,7 @@ import sys
 from collections.abc import Sequence
 from pathlib import Path
 
+from . import workspace
 from .commands import (
     checkpoint_command,
     complete_command,
@@ -90,10 +91,14 @@ def build_parser() -> argparse.ArgumentParser:
     )
     detach.add_argument("goal")
     detach.add_argument("document")
+    workspace.add_commands(subparsers)
     return parser
 
 
 def dispatch(project: Project, args: argparse.Namespace) -> int:
+    result = workspace.dispatch(project.root, args)
+    if result is not None:
+        return result
     if args.command == "status":
         return status_command(project)
     if args.command == "doctor":

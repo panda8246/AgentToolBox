@@ -1,4 +1,4 @@
 interface:
   display_name: "Goal Framework Operator"
-  short_description: "Manage durable goals and their technical plan links safely"
+  short_description: "Resume ongoing work and reconcile plan revisions with verified progress"
   default_prompt: "Use $goal-framework-operator to inspect and advance the current project goal."

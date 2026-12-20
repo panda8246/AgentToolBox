@@ -8,11 +8,16 @@ import subprocess
 from pathlib import Path
 
 from goal_framework import (
+    LEGACY_FILES,
     TEMPLATES,
+    V2_FILES,
+    checked_target,
     commands,
     copy_template,
     ensure_python_bytecode_gitignore,
     merge_agents_section,
+    project_layout,
+    read_state,
     status,
     sync_project_skills,
     warn,
@@ -37,6 +42,7 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--skip-native-init", action="store_true")
     parser.add_argument("--no-agent-prompt", action="store_true")
+    parser.add_argument("--legacy", action="store_true", help="新项目使用 1.x 目标文件布局")
     parser.add_argument("--force", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
     return parser.parse_args()
@@ -69,9 +75,17 @@ def main() -> int:
     project = Path(args.project_path).expanduser().resolve()
     if not project.is_dir():
         raise SystemExit(f"项目目录不存在：{project}")
+    layout = project_layout(read_state(project), args.legacy)
+    v2 = layout == "v2"
+    templates = V2_FILES if v2 else LEGACY_FILES
+    checked_target(project, ".agents/skills")
+    for relative in (*templates, ".gitignore", "AGENTS.md"):
+        if checked_target(project, relative).is_dir():
+            raise ValueError(f"预期为文件：{relative}")
+    existing_project = (project / templates[0]).exists()
     available = commands()
     agent = select_agent(args.agent, available)
-    status(f"项目：{project}；Agent：{agent}")
+    status(f"项目：{project}；Agent：{agent}；布局：{layout}")
     agents_path = project / "AGENTS.md"
 
     if not agents_path.exists() and not args.skip_native_init and agent != "manual":
@@ -89,43 +103,42 @@ def main() -> int:
             else:
                 run_agent(agent, command, NATIVE_PROMPT, project)
 
-    for relative_path in (
-        "docs/PROJECT.md",
-        "docs/CURRENT.md",
-        "goals/GOAL-TEMPLATE.md",
-    ):
-        copy_template(project, relative_path, args.force, args.dry_run)
-    for relative_path in ("goals/active", "goals/archive"):
-        status(f"确保目录：{relative_path}")
-        if not args.dry_run:
-            (project / relative_path).mkdir(parents=True, exist_ok=True)
-    merge_agents_section(project, args.dry_run)
+    for relative_path in templates:
+        copy_template(project, relative_path, args.force and not v2, args.dry_run)
+    if not v2:
+        for relative_path in ("goals/active", "goals/archive"):
+            status(f"确保目录：{relative_path}")
+            if not args.dry_run:
+                checked_target(project, relative_path).mkdir(parents=True, exist_ok=True)
+    merge_agents_section(project, args.dry_run, layout)
     sync_project_skills(project, args.dry_run)
     ensure_python_bytecode_gitignore(project, args.dry_run)
-    write_state(project, dry_run=args.dry_run)
+    write_state(project, layout, dry_run=args.dry_run)
 
-    if not args.no_agent_prompt:
+    if not args.no_agent_prompt and not (v2 and existing_project):
+        prompt_name = (
+            "goal-framework-v2-init-prompt.md" if v2 else "goal-framework-init-prompt.md"
+        )
         if agent == "manual":
             status(
-                "未检测到可调用 Agent。请将 templates/goal-framework-init-prompt.md 的内容粘贴到你的 Agent 终端。"
+                f"请将 templates/{prompt_name} 的内容粘贴到你的 Agent 终端。"
             )
         elif args.dry_run:
-            status(f"将调用 {agent} 填写 PROJECT.md 和 CURRENT.md。")
+            status(f"将调用 {agent} 执行 {prompt_name}。")
         else:
             command = available[agent]
-            prompt = (TEMPLATES / "goal-framework-init-prompt.md").read_text(
-                encoding="utf-8"
-            )
+            prompt = (TEMPLATES / prompt_name).read_text(encoding="utf-8")
             if command and not run_agent(agent, command, prompt, project):
                 warn(
-                    "请在所选 Agent 中手动执行 templates/goal-framework-init-prompt.md 的内容。"
+                    f"请在所选 Agent 中手动执行 templates/{prompt_name} 的内容。"
                 )
 
-    status(
-        "完成。请检查 AGENTS.md、docs/PROJECT.md、docs/CURRENT.md 与项目级 skill 后提交项目变更。"
-    )
+    status(f"完成。请检查 AGENTS.md、{'、'.join(templates)} 与项目级 skill 后提交项目变更。")
     return 0
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    try:
+        raise SystemExit(main())
+    except (OSError, ValueError) as exc:
+        raise SystemExit(str(exc))
